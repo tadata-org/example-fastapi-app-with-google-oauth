@@ -137,7 +137,11 @@ cython_debug/
 .idea_modules/
 
 # VSCode
-.vscode/
+.vscode/*
+!.vscode/settings.json
+!.vscode/tasks.json
+!.vscode/launch.json
+!.vscode/extensions.json
 
 # Ruff linter
 .ruff_cache/

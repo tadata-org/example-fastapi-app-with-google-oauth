@@ -1,10 +1,15 @@
 from fastapi import FastAPI, Request, Depends, HTTPException
 from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from pydantic import BaseModel
 from pydantic_settings import BaseSettings
 from authlib.integrations.starlette_client import OAuth
 from starlette.middleware.sessions import SessionMiddleware
 import secrets
+import jwt
+import httpx
+from typing import Optional
+from async_lru import alru_cache
 
 
 class Settings(BaseSettings):
@@ -37,16 +42,89 @@ oauth.register(
     client_kwargs={"scope": "openid email profile"},
 )
 
+security = HTTPBearer(auto_error=False)
 
-def get_current_user(request: Request) -> User | None:
+
+@alru_cache(maxsize=1)
+async def get_google_public_keys():
+    try:
+        async with httpx.AsyncClient() as client:
+            response = await client.get("https://www.googleapis.com/oauth2/v3/certs")
+            response.raise_for_status()
+            return response.json()
+    except httpx.RequestError:
+        return None
+
+
+async def verify_google_jwt(token: str) -> Optional[dict]:
+    try:
+        google_keys = await get_google_public_keys()
+        if not google_keys:
+            return None
+
+        header = jwt.get_unverified_header(token)
+        kid = header.get("kid")
+
+        # Find the matching public key for this JWT token
+        # JWT tokens contain a "kid" (key ID) in their header that tells us which
+        # of Google's public keys was used to sign this specific token.
+        # Google rotates keys periodically, so they publish multiple active keys.
+        # We need to find the exact key that matches this token's "kid" to verify its signature.
+        key_data = None
+        for key in google_keys.get("keys", []):
+            if key.get("kid") == kid:
+                key_data = key
+                break
+
+        if not key_data:
+            return None
+
+        from jwt.algorithms import RSAAlgorithm
+
+        public_key = RSAAlgorithm.from_jwk(key_data)
+
+        payload = jwt.decode(
+            token,
+            public_key,
+            algorithms=["RS256"],
+            audience=settings.google_client_id,
+            issuer="https://accounts.google.com",
+        )
+
+        return {
+            "id": payload.get("sub"),
+            "email": payload.get("email"),
+            "name": payload.get("name"),
+            "picture": payload.get("picture"),
+        }
+    except jwt.InvalidTokenError:
+        return None
+    except Exception:
+        return None
+
+
+async def get_current_user(
+    request: Request,
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(security),
+) -> User | None:
+    # Try JWT token first (for programmatic access)
+    if credentials:
+        user_data = await verify_google_jwt(credentials.credentials)
+        if user_data:
+            return User(**user_data)
+
+    # Fall back to session (for browser access)
     user_data = request.session.get("user")
     if user_data:
         return User(**user_data)
     return None
 
 
-def require_auth(request: Request) -> User:
-    user = get_current_user(request)
+async def require_auth(
+    request: Request,
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(security),
+) -> User:
+    user = await get_current_user(request, credentials)
     if not user:
         raise HTTPException(status_code=401, detail="Not authenticated")
     return user
@@ -54,7 +132,7 @@ def require_auth(request: Request) -> User:
 
 @app.get("/", response_class=HTMLResponse, include_in_schema=False)
 async def home(request: Request):
-    user = get_current_user(request)
+    user = await get_current_user(request, None)
     return HTMLResponse(f"""
     <!DOCTYPE html>
     <html>
